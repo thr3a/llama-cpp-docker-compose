@@ -27,9 +27,9 @@ services:
       /usr/local/bin/llama-server
       --host 0.0.0.0
       --port 8000
-      -m /models/Qwen3.8-Flash-Next-Uncensored-GGUF/Qwen3.8-Flash-Next-Uncensored-IQ2_M-00001-of-00002.gguf
-      --mmproj /models/Qwen3.8-Flash-Next-Uncensored-GGUF/mmproj-Qwen3.8-Flash-Next-Uncensored-F16.gguf
-      -md /models/Qwen3.8-Flash-Next-Uncensored-GGUF/Qwen3.8-Flash-Next-Uncensored-MTP-draft.gguf
+      -m /models/Huihui-Qwen3.8-Flash-Next-abliterated-v2/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf
+      --mmproj /models/Huihui-Qwen3.8-Flash-Next-abliterated-v2/mmproj-Qwen3.8-Flash-Next-BF16.gguf
+      -md /models/Qwen3.8-Flash-Next-GGUF-unsloth/mtp-Qwen3.8-Flash-Next-Q8_0.gguf
       -ngl all -c 40900 -a gpt-4o-mini --flash-attn on --threads 16 --jinja
       -fit off --load-mode none --lazy-mode on-direct
       -ctv q8_0 -ctk q8_0 --ubatch-size 16384 --batch-size 16384
