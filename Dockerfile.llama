@@ -1,0 +1,106 @@
+# kyuz0/amd-strix-halo-toolboxes の strix-llama イメージ (custom retained-PM4 ROCr/HIP 入り) をベースに、
+# llama.cpp だけをフォーク (halo-box/strix-llama.cpp) から本家 ggml-org/llama.cpp の master に差し替える。
+#
+# ビルド:
+#   docker build -f Dockerfile.llama -t strix-llama-upstream .
+# 最新 master を取り直すとき:
+#   docker build -f Dockerfile.llama --build-arg CACHEBUST=$(date +%s) -t strix-llama-upstream .
+
+ARG BASE_IMAGE=kyuz0/amd-strix-halo-toolboxes:rocm-10.0-strix-llama_20261216T211841
+
+# build stage (ベースイメージは fedora-minimal でコンパイラが無いので、同じ Fedora 44 + ROCm 10.0 SDK で別途ビルド)
+FROM registry.fedoraproject.org/fedora:44 AS builder
+
+RUN <<'EOF'
+tee /etc/yum.repos.d/rocm.repo <<REPO
+[amdrocm-stable]
+name=ROCm 10.0.0
+baseurl=https://stable.repo.amd.com/rocm/core/packages/rhel10/x86_64
+enabled=1
+priority=50
+gpgcheck=1
+gpgkey=https://stable.repo.amd.com/rocm/gpg/packages.gpg
+REPO
+EOF
+
+RUN dnf -y --nodocs --setopt=install_weak_deps=False \
+  install \
+  make gcc gcc-c++ cmake ninja-build git-core curl libcurl-devel openssl-devel python3 \
+  amdrocm-core-devel10.0-gfx1151 amdrocm10.0-gfx1151 \
+  && dnf clean all && rm -rf /var/cache/dnf/*
+
+RUN <<'EOF'
+set -eux
+v=$(basename "$(realpath /opt/rocm/core-*)")
+ln -sfn "$v" /opt/rocm/core
+for d in bin include lib libexec share; do
+  ln -sfn "$v/$d" "/opt/rocm/$d"
+done
+ln -sfn "$v/lib/llvm" /opt/rocm/llvm
+ln -sfn "$v/lib/llvm/amdgcn" /opt/rocm/amdgcn
+EOF
+
+ENV ROCM_PATH=/opt/rocm \
+  HIP_PATH=/opt/rocm \
+  ROCM_ROOT=/opt/rocm \
+  PATH=/opt/rocm/bin:/opt/rocm/core/bin:/opt/rocm/core/lib/llvm/bin:$PATH \
+  LD_LIBRARY_PATH=/opt/rocm/core/lib/rocm_sysdeps/lib:/opt/rocm/core/lib
+
+WORKDIR /opt/llama.cpp
+ARG REPO=https://github.com/ggml-org/llama.cpp.git
+ARG BRANCH=master
+ARG CACHEBUST=0
+RUN echo "${CACHEBUST}" && git clone --depth 1 -b ${BRANCH} --single-branch ${REPO} .
+
+# フラグは strix-llama と同じ (GGML_HIP_GRAPHS=ON が retained PM4 に必要)。
+# リンクは SDK の HIP に対して行い、実行時は LD_LIBRARY_PATH でベースイメージの custom ランタイムに差し替わる。
+RUN cmake -S . -B build \
+  -G Ninja \
+  -DGGML_HIP=ON \
+  -DGGML_VULKAN=OFF \
+  -DGGML_HIP_GRAPHS=ON \
+  -DGGML_HIP_NO_VMM=ON \
+  -DGGML_HIP_MMQ_MFMA=ON \
+  -DGGML_HIP_RCCL=OFF \
+  -DGGML_CUDA_FA=ON \
+  -DGGML_CUDA_FA_ALL_QUANTS=OFF \
+  -DGPU_TARGETS=gfx1151 \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_RPC=ON \
+  -DLLAMA_BUILD_TESTS=OFF \
+  -DCMAKE_INSTALL_PREFIX=/opt/llama-install \
+  -DCMAKE_INSTALL_LIBDIR=lib64 \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DROCM_PATH=/opt/rocm \
+  -DHIP_PATH=/opt/rocm \
+  -DHIP_PLATFORM=amd \
+  && cmake --build build --parallel "$(nproc)" \
+  && cmake --install build \
+  && find build -type f -name 'lib*.so*' -exec cp -n {} /opt/llama-install/lib64/ \; \
+  && { cp build/bin/*rpc-server /opt/llama-install/bin/ 2>/dev/null || true; } \
+  && printf 'llama_cpp=%s (%s %s)\n' "$(git rev-parse --short HEAD)" "${REPO}" "${BRANCH}" > /opt/llama-install/llama-version.txt \
+  && cat /opt/llama-install/llama-version.txt
+
+# runtime stage
+FROM ${BASE_IMAGE}
+
+# フォーク版の llama.cpp バイナリ/ライブラリを消してから本家版を入れる (古い .so が残って混ざるのを防ぐ)
+RUN rm -f /usr/local/bin/llama* /usr/local/bin/ggml-rpc-server /usr/local/bin/rpc-server \
+     /usr/local/lib64/libllama* /usr/local/lib64/libggml* /usr/local/lib64/libmtmd* \
+     /usr/lib64/libllama* \
+  && rm -rf /usr/local/lib64/cmake/llama /usr/local/lib64/cmake/ggml
+
+COPY --from=builder /opt/llama-install/bin/ /usr/local/bin/
+COPY --from=builder /opt/llama-install/lib64/ /usr/local/lib64/
+COPY --from=builder /opt/llama-install/llama-version.txt /opt/strix/llama-version.txt
+
+RUN ldconfig \
+  && find /usr/local/lib64 -maxdepth 1 -type f -name 'libllama*.so*' -exec cp -n {} /usr/lib64/ \; \
+  && ldconfig \
+  && if ldd /usr/local/bin/llama-server /usr/local/lib64/libggml-hip.so | grep 'not found'; then \
+       echo 'ERROR: unresolved dependencies'; exit 1; fi \
+  && ldd /usr/local/lib64/libggml-hip.so | grep -E 'libamdhip64|libhsa-runtime64' | grep -q /opt/strix/lib \
+  && /usr/local/bin/llama-server --version
+
+CMD ["/bin/bash"]
