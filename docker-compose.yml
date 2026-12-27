@@ -14,10 +14,7 @@ x-common-settings: &common-settings
 services:
   main:
     <<: *common-settings
-    image: strix-llama-upstream
-    build:
-      context: .
-      dockerfile: Dockerfile.llama
+    image: kyuz0/amd-strix-halo-toolboxes:rocm-10.0_20261227T050649
     ports:
       - "8000:8000"
     devices:
