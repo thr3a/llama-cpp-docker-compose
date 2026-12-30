@@ -5,7 +5,7 @@ services:
       context: .
       dockerfile: Dockerfile.gufo
       args:
-        BASE: kyuz0/amd-strix-halo-toolboxes:rocm-10.0-gufo_20261226T063922
+        BASE: kyuz0/amd-strix-halo-toolboxes:rocm-10.0-gufo_20261230T071527
     ports:
       - "8000:8000"
     volumes:

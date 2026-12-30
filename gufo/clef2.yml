@@ -1,0 +1,8 @@
+services:
+  main:
+    image: kyuz0/amd-strix-halo-toolboxes:rocm-10.0-gufo_20261230T071527
+    command: >
+      gufo serve --host 0.0.0.0 --port 8000 decision
+      --model /models/Clef/Clef-2-Q4_K_M.gguf
+      --mmproj /models/Clef/mmproj-Clef-2-BF16.gguf
+      --served-model-name gpt-4o-mini --context 98304

@@ -1,6 +1,4 @@
-# kyuz0のgufoイメージに拡張 muse_glimmer を組み込む
-# (拡張モジュールはgufoのビルドごとに専用なので、BASEを更新したら必ず再ビルドする)
-ARG BASE=kyuz0/amd-strix-halo-toolboxes:rocm-10.0-gufo_20261226T063922
+ARG BASE=kyuz0/amd-strix-halo-toolboxes:rocm-10.0-gufo
 
 FROM ${BASE} AS extension
 # ベースイメージのビルド時と同じツールチェーン
@@ -8,6 +6,7 @@ RUN microdnf -y --nodocs --setopt=install_weak_deps=0 install \
       gcc gcc-c++ cmake ninja-build pkgconf-pkg-config git-core libicu-devel \
       glibc-static amdrocm-core-devel10.0-gfx1151
 ARG MUSE_GLIMMER_VERSION=0.6.1
+# https://github.com/franzmoca/muse-glimmer-gufo-extension
 RUN gufo extension install muse_glimmer@${MUSE_GLIMMER_VERSION}
 
 FROM ${BASE}
