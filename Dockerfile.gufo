@@ -1,13 +1,52 @@
 ARG BASE=kyuz0/amd-strix-halo-toolboxes:rocm-10.0-gufo
 
-FROM ${BASE} AS extension
+FROM ${BASE} AS toolchain
 # ベースイメージのビルド時と同じツールチェーン
 RUN microdnf -y --nodocs --setopt=install_weak_deps=0 install \
       gcc gcc-c++ cmake ninja-build pkgconf-pkg-config git-core libicu-devel \
-      glibc-static amdrocm-core-devel10.0-gfx1151
+      glibc-static amdrocm-core-devel10.0-gfx1151 \
+      libcurl-devel openssl-devel libpng-devel libjpeg-turbo-devel libwebp-devel \
+      libsndfile-devel soxr-devel libavformat-free-devel libavcodec-free-devel \
+      libavutil-free-devel libswscale-free-devel cargo rust opus-devel libuuid-devel
+
+# ベースイメージに無いXRTのヘッダーだけ取る(コミットはベースイメージのlibxrt 2.28と同じもの)
+ARG XRT_COMMIT=157ff0a5e0904bc78fbebc210d368782a968bc89
+RUN git init -q /opt/xrt && cd /opt/xrt \
+    && git fetch -q --depth=1 --filter=blob:none https://github.com/Xilinx/XRT.git "$XRT_COMMIT" \
+    && git sparse-checkout set src/runtime_src/core/include src/CMake/config \
+    && git checkout -q --detach FETCH_HEAD \
+    && cp -r src/runtime_src/core/include /opt/xilinx/xrt/include \
+    && sed -e 's/@XRT_VERSION_MAJOR@/2/; s/@XRT_VERSION_MINOR@/28/; s/@XRT_VERSION_STRING@/2.28.0/' \
+         src/CMake/config/version-slim.h.in > /opt/xilinx/xrt/include/xrt/detail/version-slim.h
+
+FROM toolchain AS builder
+# ベースイメージと同じコミットのgufoに logit_bias のパッチを当ててビルドする
+# メモリを使うので、モデルを止めてからビルドする
+ARG BUILD_JOBS=28
+COPY patches/gufo-logit-bias.patch /tmp/
+RUN commit="$(gufo --version | head -n 1 | grep -oE '[0-9a-f]{40}')" \
+    && git init -q /opt/gufo && cd /opt/gufo \
+    && git fetch -q --depth=1 https://github.com/gufo-org/gufo.git "$commit" \
+    && git checkout -q --detach FETCH_HEAD \
+    && git apply /tmp/gufo-logit-bias.patch \
+    && cmake -S . -B build/release -G Ninja \
+         -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+         -DCMAKE_CXX_FLAGS='-include format' \
+         -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+         -DBUILD_TESTING=OFF -DGUFO_BUILD_TOOLS=OFF -DENGINE_ENABLE_HIP=ON \
+         -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
+         -DGUFO_REVISION="$commit" \
+         -DGUFO_RELEASE_VERSION="$(cat version.txt)" \
+         -DCMAKE_INSTALL_PREFIX=/usr/local \
+    && cmake --build build/release --parallel "$BUILD_JOBS" \
+    && DESTDIR=/out cmake --install build/release \
+    && rm -f /out/usr/local/lib/gufo/libgufo_npu_xrt.so \
+    && cp -a /out/usr/local/. /usr/local/
+
 ARG MUSE_GLIMMER_VERSION=0.6.1
 # https://github.com/franzmoca/muse-glimmer-gufo-extension
 RUN gufo extension install muse_glimmer@${MUSE_GLIMMER_VERSION}
 
 FROM ${BASE}
-COPY --from=extension /root/.local/share/gufo/extensions /root/.local/share/gufo/extensions
+COPY --from=builder /out/usr/local/ /usr/local/
+COPY --from=builder /root/.local/share/gufo/extensions /root/.local/share/gufo/extensions

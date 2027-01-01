@@ -1,0 +1,865 @@
+diff --git a/docs/server/text.md b/docs/server/text.md
+index a115b808..9c11c320 100644
+--- a/docs/server/text.md
++++ b/docs/server/text.md
+@@ -14,6 +14,7 @@ Anthropic Messages, plain completions and the token tools.
+ | `max_tokens`, `max_completion_tokens` | Most tokens to generate. Without either, generation runs until the model stops or the context is full. |
+ | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Sampling; see [ranges](#sampling). |
+ | `repeat_penalty`, `repeat_last_n`, `frequency_penalty`, `presence_penalty` | Penalties, as in llama.cpp. |
++| `logit_bias` | `{"<token ID>": bias}`, -100 to 100, at most 512 nonzero entries; added to the logits before the penalties. IDs come from `/tokenize`. |
+ | `stop` | Null, a string, or up to four strings. |
+ | `stream`, `stream_options.include_usage` | Server-sent events; the final usage chunk on request. |
+ | `return_progress` | Prefill progress while streaming; see [progress](#prefill-progress). |
+@@ -23,8 +24,8 @@ Anthropic Messages, plain completions and the token tools.
+ | `lora` | Adapter selection; see [LoRA and steering](../lora.md). |
+ | `reasoning`, `include` | Ignored. They belong to [Responses](#responses); set the effort here with `reasoning_effort`. |
+ 
+-`logprobs: false`, an empty `logit_bias`, `response_format: {"type":"text"}`
+-and `modalities: ["text"]` are accepted. Token biases and audio output return
++`logprobs: false`, `response_format: {"type":"text"}`
++and `modalities: ["text"]` are accepted. Audio output returns
+ 400. A null `temperature`, `top_p`, `seed`, `frequency_penalty`,
+ `presence_penalty`, `stop` or token limit keeps the server default; a null
+ `top_k`, `min_p`, `repeat_penalty` or `repeat_last_n` returns 400.
+diff --git a/src/families/qwen/kernels/sample.hip b/src/families/qwen/kernels/sample.hip
+index 95bb8d86..0178f2ea 100644
+--- a/src/families/qwen/kernels/sample.hip
++++ b/src/families/qwen/kernels/sample.hip
+@@ -179,7 +179,7 @@ __global__ void ApplySparsePenaltiesKernel(
+   if (token >= vocab_size) {
+     return;
+   }
+-  float adjusted = logits[token];
++  float adjusted = logits[token] + penalty.bias;
+   if (penalty.repeated && repeat_penalty != 1.0F) {
+     adjusted = adjusted <= 0.0F ? adjusted * repeat_penalty
+                                 : adjusted / repeat_penalty;
+diff --git a/src/families/qwen/qwen4exp_engine/rocm/kernels_moe.hip.cpp b/src/families/qwen/qwen4exp_engine/rocm/kernels_moe.hip.cpp
+index d5efbe62..06ab3fee 100644
+--- a/src/families/qwen/qwen4exp_engine/rocm/kernels_moe.hip.cpp
++++ b/src/families/qwen/qwen4exp_engine/rocm/kernels_moe.hip.cpp
+@@ -352,6 +352,7 @@ __global__ void PenaltyArgmaxPartialKernel(const float* logits,
+       const auto penalty = penalties.penalties[begin];
+       // Preserve the CPU's FP64 operations. In particular, do not narrow
+       // the adjusted logit before comparing close candidates.
++      value = __dadd_rn(value, double(penalty.bias));
+       if (penalty.repeated && repeat != 1.0F)
+         value = value <= 0 ? __dmul_rn(value, double(repeat))
+                            : __ddiv_rn(value, double(repeat));
+@@ -419,6 +420,7 @@ __global__ void PenaltyArgmaxSpanKernel(
+       const auto penalty = penalties.penalties[e];
+       // Preserve the CPU's FP64 operations. In particular, do not narrow
+       // the adjusted logit before comparing close candidates.
++      value = __dadd_rn(value, double(penalty.bias));
+       if (penalty.repeated && repeat != 1.0F)
+         value = value <= 0 ? __dmul_rn(value, double(repeat))
+                            : __ddiv_rn(value, double(repeat));
+diff --git a/src/families/qwen/qwen4exp_engine/screened_row.cpp b/src/families/qwen/qwen4exp_engine/screened_row.cpp
+index c588bb02..307d5e5f 100644
+--- a/src/families/qwen/qwen4exp_engine/screened_row.cpp
++++ b/src/families/qwen/qwen4exp_engine/screened_row.cpp
+@@ -72,6 +72,7 @@ double Penalized(const SamplerState& sampler, const LogitCandidate& entry) {
+                                               &sampling::TokenPenalty::token);
+   if (found == penalties.end() || found->token != entry.token)
+     return logit;
++  logit += found->bias;
+   if (found->repeated && config.repeat_penalty != 1.0F)
+     logit = logit <= 0 ? logit * config.repeat_penalty
+                        : logit / config.repeat_penalty;
+@@ -176,7 +177,8 @@ std::optional<ScreenPlan> PlanScreen(const SamplerState& sampler,
+   const auto width = SelectionWidth(config);
+   if (config.logprobs || width == 0 || width > kMaxScreenTop ||
+       config.repeat_penalty < 1.0F || config.frequency_penalty < 0.0F ||
+-      config.presence_penalty < 0.0F)
++      config.presence_penalty < 0.0F ||
++      (config.logit_bias && !config.logit_bias->empty()))
+     return std::nullopt;
+   const auto top = static_cast<std::uint32_t>(width);
+   ScreenPlan plan;
+diff --git a/src/protocol/chat_request/include/gufo/chat_request.h b/src/protocol/chat_request/include/gufo/chat_request.h
+index 67bf63ad..e25b6dfe 100644
+--- a/src/protocol/chat_request/include/gufo/chat_request.h
++++ b/src/protocol/chat_request/include/gufo/chat_request.h
+@@ -191,6 +191,15 @@ typedef struct GufoChatMessage {
+   void (*set)(void* state, const uint8_t* data, size_t len);
+ } GufoChatMessage;
+ 
++/* One entry of a request's logit_bias. */
++typedef struct GufoChatLogitBias {
++  uint32_t token;
++  float bias;
++} GufoChatLogitBias;
++
++/* The most logit_bias entries of one request. */
++#define GUFO_CHAT_MAX_LOGIT_BIAS 512
++
+ /* The sampling options a request sets: a field counts only with its bit in
+    set. They passed every check that does not need the server's defaults. */
+ typedef struct GufoChatSampling {
+@@ -205,6 +214,9 @@ typedef struct GufoChatSampling {
+   uint64_t min_keep;
+   uint64_t repeat_last_n;
+   int64_t seed;
++  /* logit_bias without its zeros, by increasing token; no bit in set. */
++  uint32_t logit_bias_count;
++  GufoChatLogitBias logit_bias[GUFO_CHAT_MAX_LOGIT_BIAS];
+ } GufoChatSampling;
+ 
+ #define GUFO_CHAT_SET_TEMPERATURE (1u << 0)
+diff --git a/src/protocol/chat_request/src/lib.rs b/src/protocol/chat_request/src/lib.rs
+index 464d5070..2b41dad5 100644
+--- a/src/protocol/chat_request/src/lib.rs
++++ b/src/protocol/chat_request/src/lib.rs
+@@ -34,7 +34,7 @@ use gufo_ffi::guard_or;
+ use host::{Callbacks, Host};
+ pub use host::{GufoChatEvent, GufoChatHost, GufoChatMessage, GufoChatRejection, HostField};
+ pub use options::*;
+-pub use sampling::GufoChatSampling;
++pub use sampling::{GufoChatLogitBias, GufoChatSampling, MAX_LOGIT_BIAS};
+ use std::ffi::c_void;
+ 
+ #[repr(C)]
+diff --git a/src/protocol/chat_request/src/sampling.rs b/src/protocol/chat_request/src/sampling.rs
+index ecaf5f4d..46ed4ee9 100644
+--- a/src/protocol/chat_request/src/sampling.rs
++++ b/src/protocol/chat_request/src/sampling.rs
+@@ -3,7 +3,7 @@
+ //! the overrides to them and validates the result.
+ 
+ use crate::error::{Outcome, bad_request};
+-use gufo_json::Value;
++use gufo_json::{Object, Value};
+ 
+ /// A member's value, as far as the checks look at it.
+ #[derive(Debug, Clone, Copy, PartialEq)]
+@@ -37,9 +37,20 @@ impl From<&Value> for Kind {
+     }
+ }
+ 
+-/// `GufoChatSampling`: the options a request sets, each with its bit in `set`.
++/// `GufoChatLogitBias`: one entry of a request's `logit_bias`.
+ #[repr(C)]
+ #[derive(Debug, Clone, Copy, Default, PartialEq)]
++pub struct GufoChatLogitBias {
++    pub token: u32,
++    pub bias: f32,
++}
++
++/// `GUFO_CHAT_MAX_LOGIT_BIAS`: the most `logit_bias` entries of one request.
++pub const MAX_LOGIT_BIAS: usize = 512;
++
++/// `GufoChatSampling`: the options a request sets, each with its bit in `set`.
++#[repr(C)]
++#[derive(Debug, Clone, Copy, PartialEq)]
+ pub struct GufoChatSampling {
+     pub set: u32,
+     pub temperature: f32,
+@@ -52,6 +63,29 @@ pub struct GufoChatSampling {
+     pub min_keep: u64,
+     pub repeat_last_n: u64,
+     pub seed: i64,
++    /// `logit_bias` without its zeros, by increasing token; no bit in `set`.
++    pub logit_bias_count: u32,
++    pub logit_bias: [GufoChatLogitBias; MAX_LOGIT_BIAS],
++}
++
++impl Default for GufoChatSampling {
++    fn default() -> Self {
++        Self {
++            set: 0,
++            temperature: 0.0,
++            top_p: 0.0,
++            min_p: 0.0,
++            repeat_penalty: 0.0,
++            frequency_penalty: 0.0,
++            presence_penalty: 0.0,
++            top_k: 0,
++            min_keep: 0,
++            repeat_last_n: 0,
++            seed: 0,
++            logit_bias_count: 0,
++            logit_bias: [GufoChatLogitBias::default(); MAX_LOGIT_BIAS],
++        }
++    }
+ }
+ 
+ pub const SET_TEMPERATURE: u32 = 1 << 0;
+@@ -148,12 +182,52 @@ fn unsupported(name: &[u8], value: Kind) -> bool {
+         || name.starts_with(b"dry_")
+ }
+ 
++/// OpenAI's `logit_bias`: token IDs as keys, each with a number from -100 to
++/// 100 that is added to the token's logit. A zero changes nothing and is left
++/// out, so a request of zeros samples as one without the field.
++fn read_logit_bias(biases: &Object, out: &mut GufoChatSampling) -> Outcome<()> {
++    let refused = |message: String| bad_request("invalid_logit_bias", message);
++    let mut count = 0;
++    for (key, value) in biases.members() {
++        let token = key
++            .parse::<u32>()
++            .ok()
++            .filter(|token| token.to_string() == *key)
++            .ok_or_else(|| refused(format!("'logit_bias' key '{key}' is not a token ID")))?;
++        let bias = match value {
++            Value::Number(number) if (-100.0..=100.0).contains(&number.value()) => number.value(),
++            _ => {
++                return Err(refused(format!(
++                    "'logit_bias' of token {token} must be a number between -100 and 100"
++                )));
++            }
++        };
++        if bias as f32 == 0.0 {
++            continue;
++        }
++        let entry = out.logit_bias.get_mut(count).ok_or_else(|| {
++            refused(format!("'logit_bias' must have at most {MAX_LOGIT_BIAS} nonzero entries"))
++        })?;
++        *entry = GufoChatLogitBias { token, bias: bias as f32 };
++        count += 1;
++    }
++    let entries = &mut out.logit_bias[..count];
++    entries.sort_unstable_by_key(|entry| entry.token);
++    if let Some(pair) = entries.windows(2).find(|pair| pair[0].token == pair[1].token) {
++        return Err(refused(format!("'logit_bias' names token {} twice", pair[0].token)));
++    }
++    out.logit_bias_count = count as u32;
++    Ok(())
++}
++
+ /// The members of a request body that matter here.
+ #[derive(Debug, Default)]
+ pub struct Members<'a> {
+     values: [Option<Kind>; FIELDS.len()],
+     /// The first member no request may have.
+     unsupported: Option<&'a [u8]>,
++    /// The entries of `logit_bias`, which only a parsed body has.
++    logit_bias: Option<&'a Object>,
+ }
+ 
+ impl<'a> Members<'a> {
+@@ -161,7 +235,12 @@ impl<'a> Members<'a> {
+     pub fn of(body: &'a Value) -> Self {
+         let mut members = Self::default();
+         for (name, value) in body.as_object().map_or(&[][..], |object| object.members()) {
+-            members.add(name.as_bytes(), Kind::from(value));
++            match value {
++                Value::Object(biases) if name == "logit_bias" => {
++                    members.logit_bias.get_or_insert(biases);
++                }
++                _ => members.add(name.as_bytes(), Kind::from(value)),
++            }
+         }
+         members
+     }
+@@ -363,6 +442,9 @@ impl<'a> Members<'a> {
+             put(SET_PRESENCE_PENALTY);
+         }
+         out.set = set;
++        if let Some(biases) = self.logit_bias {
++            read_logit_bias(biases, &mut out)?;
++        }
+ 
+         // Check the original JSON number, not the narrowed float: 1.00000001
+         // must not round into the permitted top-p range. Native sampler
+@@ -544,6 +626,49 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn logit_bias_is_read_by_token() {
++        let read = |text: &str| {
++            let out = sampling(text).unwrap();
++            out.logit_bias[..out.logit_bias_count as usize]
++                .iter()
++                .map(|entry| (entry.token, entry.bias))
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(
++            read(r#"{"logit_bias":{"1248":-3.5,"320":-2.5,"7":0,"0":100}}"#),
++            [(0, 100.0), (320, -2.5), (1248, -3.5)]
++        );
++        // All zeros is the same request as none.
++        assert_eq!(sampling(r#"{"logit_bias":{"320":0.0}}"#).unwrap(), GufoChatSampling::default());
++        for (bias, reason) in [
++            (r#"{"a":1}"#, "'logit_bias' key 'a' is not a token ID"),
++            (r#"{"-1":1}"#, "'logit_bias' key '-1' is not a token ID"),
++            (r#"{"01":1}"#, "'logit_bias' key '01' is not a token ID"),
++            (r#"{"4294967296":1}"#, "'logit_bias' key '4294967296' is not a token ID"),
++            (r#"{"5":"1"}"#, "'logit_bias' of token 5 must be a number between -100 and 100"),
++            (r#"{"5":-100.5}"#, "'logit_bias' of token 5 must be a number between -100 and 100"),
++        ] {
++            assert_eq!(
++                message(sampling(&format!(r#"{{"logit_bias":{bias}}}"#))),
++                format!("invalid_logit_bias: {reason}")
++            );
++        }
++        let many = |count: usize| {
++            let entries: Vec<_> = (0..count).map(|token| format!(r#""{token}":1"#)).collect();
++            sampling(&format!(r#"{{"logit_bias":{{{}}}}}"#, entries.join(",")))
++        };
++        assert_eq!(many(MAX_LOGIT_BIAS).unwrap().logit_bias_count as usize, MAX_LOGIT_BIAS);
++        assert_eq!(
++            message(many(MAX_LOGIT_BIAS + 1)),
++            "invalid_logit_bias: 'logit_bias' must have at most 512 nonzero entries"
++        );
++        assert_eq!(
++            message(sampling(r#"{"logit_bias":[[320,-1]]}"#)),
++            "unsupported_sampling: request field 'logit_bias' is not supported"
++        );
++    }
++
+     #[test]
+     fn logprobs_follow_each_api() {
+         let chat = |text: &str| Members::of(&parse(text)).chat_logprobs();
+diff --git a/src/runtime/sampling/logit_sampler/include/gufo/logit_sampler.h b/src/runtime/sampling/logit_sampler/include/gufo/logit_sampler.h
+index e4edc2b3..57fb7d65 100644
+--- a/src/runtime/sampling/logit_sampler/include/gufo/logit_sampler.h
++++ b/src/runtime/sampling/logit_sampler/include/gufo/logit_sampler.h
+@@ -35,6 +35,7 @@ typedef struct GufoSamplingPenalty {
+   uint32_t token;
+   uint32_t generated_count;
+   uint32_t repeated;
++  float bias;
+ } GufoSamplingPenalty;
+ 
+ /* Layout of gufo::sampling::Probability. */
+diff --git a/src/runtime/sampling/logit_sampler/src/build.rs b/src/runtime/sampling/logit_sampler/src/build.rs
+index 304553a9..e8a8ed9f 100644
+--- a/src/runtime/sampling/logit_sampler/src/build.rs
++++ b/src/runtime/sampling/logit_sampler/src/build.rs
+@@ -149,7 +149,8 @@ mod tests {
+         let config = GufoSamplingConfig { temperature: 1.0, top_p: 0.6, ..Default::default() };
+         assert_eq!(build_distribution(&logits, &config, &[]).unwrap().len(), 1);
+         let greedy = GufoSamplingConfig::default();
+-        let penalties = [GufoSamplingPenalty { token: 1, generated_count: 0, repeated: 1 }];
++        let penalties =
++            [GufoSamplingPenalty { token: 1, generated_count: 0, repeated: 1, bias: 0.0 }];
+         let config = GufoSamplingConfig { repeat_penalty: 2.0, ..greedy };
+         assert_eq!(
+             build_distribution(&logits, &config, &penalties).unwrap(),
+diff --git a/src/runtime/sampling/logit_sampler/src/constrained.rs b/src/runtime/sampling/logit_sampler/src/constrained.rs
+index c2e4719a..c2d9e020 100644
+--- a/src/runtime/sampling/logit_sampler/src/constrained.rs
++++ b/src/runtime/sampling/logit_sampler/src/constrained.rs
+@@ -137,8 +137,8 @@ mod tests {
+             .map(|(&logit, &allowed)| if allowed != 0 { logit } else { f32::NEG_INFINITY })
+             .collect();
+         let penalties = [
+-            GufoSamplingPenalty { token: 2, generated_count: 1, repeated: 1 },
+-            GufoSamplingPenalty { token: 1000, generated_count: 0, repeated: 1 },
++            GufoSamplingPenalty { token: 2, generated_count: 1, repeated: 1, bias: 0.5 },
++            GufoSamplingPenalty { token: 1000, generated_count: 0, repeated: 1, bias: -2.5 },
+         ];
+         for top_k in [1, 5, 40] {
+             let config = GufoSamplingConfig {
+diff --git a/src/runtime/sampling/logit_sampler/src/greedy.rs b/src/runtime/sampling/logit_sampler/src/greedy.rs
+index 3969dc1b..f89832fe 100644
+--- a/src/runtime/sampling/logit_sampler/src/greedy.rs
++++ b/src/runtime/sampling/logit_sampler/src/greedy.rs
+@@ -137,7 +137,7 @@ mod tests {
+         let config = GufoSamplingConfig::default();
+         assert_eq!(greedy(&logits, &config, &[], None), Ok(70));
+         let config = GufoSamplingConfig { presence_penalty: 1.0, ..Default::default() };
+-        let penalties = [Penalty { token: 70, generated_count: 1, repeated: 0 }];
++        let penalties = [Penalty { token: 70, generated_count: 1, repeated: 0, bias: 0.0 }];
+         assert_eq!(greedy(&logits, &config, &penalties, None), Ok(150));
+         let mut mask = vec![1u8; 200];
+         mask[70] = 0;
+@@ -231,6 +231,7 @@ mod tests {
+                     token: (next() % n as u64) as u32,
+                     generated_count: (next() % 3) as u32,
+                     repeated: (next() % 2) as u32,
++                    bias: (next() % 3) as f32 - 1.0,
+                 })
+                 .collect();
+             penalties.sort_by_key(|penalty| penalty.token);
+diff --git a/src/runtime/sampling/logit_sampler/src/linear.rs b/src/runtime/sampling/logit_sampler/src/linear.rs
+index 2166264d..68e78c82 100644
+--- a/src/runtime/sampling/logit_sampler/src/linear.rs
++++ b/src/runtime/sampling/logit_sampler/src/linear.rs
+@@ -270,7 +270,8 @@ mod tests {
+         let mut state = 3u64;
+         let logits: Vec<f32> =
+             (0..40_000).map(|_| ((crate::rng::uniform(&mut state) - 0.5) * 8.0) as f32).collect();
+-        let penalties = [GufoSamplingPenalty { token: 9, generated_count: 2, repeated: 1 }];
++        let penalties =
++            [GufoSamplingPenalty { token: 9, generated_count: 2, repeated: 1, bias: -2.5 }];
+         for (min_p, penalties) in [(0.0f32, &penalties[..0]), (0.05, &penalties[..])] {
+             let config = GufoSamplingConfig {
+                 temperature: 0.9,
+diff --git a/src/runtime/sampling/logit_sampler/src/penalty.rs b/src/runtime/sampling/logit_sampler/src/penalty.rs
+index 7047679c..eb757d50 100644
+--- a/src/runtime/sampling/logit_sampler/src/penalty.rs
++++ b/src/runtime/sampling/logit_sampler/src/penalty.rs
+@@ -1,4 +1,5 @@
+-//! Repetition, frequency and presence penalties on single logits.
++//! Logit biases and repetition, frequency and presence penalties on single
++//! logits.
+ 
+ use crate::types::{Error, GufoSamplingConfig, GufoSamplingPenalty, Result};
+ 
+@@ -6,7 +7,7 @@ use crate::types::{Error, GufoSamplingConfig, GufoSamplingPenalty, Result};
+ /// path rounds through this one function.
+ #[inline]
+ pub fn penalize(logit: f64, config: &GufoSamplingConfig, penalty: &GufoSamplingPenalty) -> f64 {
+-    let mut logit = logit;
++    let mut logit = logit + f64::from(penalty.bias);
+     if penalty.repeated != 0 && config.repeat_penalty != 1.0 {
+         let factor = f64::from(config.repeat_penalty);
+         logit = if logit <= 0.0 { logit * factor } else { logit / factor };
+@@ -111,19 +112,24 @@ mod tests {
+ 
+     #[test]
+     fn penalize_scales_by_sign_then_subtracts() {
+-        let penalty = GufoSamplingPenalty { token: 3, generated_count: 2, repeated: 1 };
++        let penalty = GufoSamplingPenalty { token: 3, generated_count: 2, repeated: 1, bias: 0.0 };
+         assert_eq!(penalize(4.0, &config(), &penalty), 4.0 / 2.0 - 1.0 - 0.25);
+         assert_eq!(penalize(-4.0, &config(), &penalty), -8.0 - 1.0 - 0.25);
+         let unrepeated = GufoSamplingPenalty { repeated: 0, ..penalty };
+         assert_eq!(penalize(4.0, &config(), &unrepeated), 4.0 - 1.0 - 0.25);
++        // The bias comes first, so it decides how a repetition scales.
++        let biased = GufoSamplingPenalty { bias: -6.0, ..penalty };
++        assert_eq!(penalize(4.0, &config(), &biased), -4.0 - 1.0 - 0.25);
++        let only = GufoSamplingPenalty { token: 3, bias: 0.75, ..Default::default() };
++        assert_eq!(penalize(4.0, &config(), &only), 4.75);
+     }
+ 
+     #[test]
+     fn cursor_matches_binary_search() {
+         let penalties = [
+-            GufoSamplingPenalty { token: 1, generated_count: 1, repeated: 0 },
+-            GufoSamplingPenalty { token: 5, generated_count: 0, repeated: 1 },
+-            GufoSamplingPenalty { token: 64, generated_count: 3, repeated: 1 },
++            GufoSamplingPenalty { token: 1, generated_count: 1, repeated: 0, bias: 0.0 },
++            GufoSamplingPenalty { token: 5, generated_count: 0, repeated: 1, bias: -2.5 },
++            GufoSamplingPenalty { token: 64, generated_count: 3, repeated: 1, bias: 0.5 },
+         ];
+         let mut cursor = Cursor::new(&penalties);
+         assert!(cursor.any_in(0, 2));
+diff --git a/src/runtime/sampling/logit_sampler/src/row.rs b/src/runtime/sampling/logit_sampler/src/row.rs
+index 2b8a49f0..37c59f57 100644
+--- a/src/runtime/sampling/logit_sampler/src/row.rs
++++ b/src/runtime/sampling/logit_sampler/src/row.rs
+@@ -251,9 +251,9 @@ mod tests {
+         let config =
+             GufoSamplingConfig { repeat_penalty: 1.3, presence_penalty: 0.5, ..Default::default() };
+         let penalties = [
+-            GufoSamplingPenalty { token: 5, generated_count: 1, repeated: 1 },
+-            GufoSamplingPenalty { token: 700, generated_count: 0, repeated: 1 },
+-            GufoSamplingPenalty { token: 4999, generated_count: 2, repeated: 0 },
++            GufoSamplingPenalty { token: 5, generated_count: 1, repeated: 1, bias: 0.5 },
++            GufoSamplingPenalty { token: 700, generated_count: 0, repeated: 1, bias: -2.5 },
++            GufoSamplingPenalty { token: 4999, generated_count: 2, repeated: 0, bias: 0.0 },
+         ];
+         let row = LogitRow::new(&logits, &config, &penalties).unwrap();
+         let mut out = Vec::new();
+diff --git a/src/runtime/sampling/logit_sampler/src/softmax.rs b/src/runtime/sampling/logit_sampler/src/softmax.rs
+index 668eb4b5..b398ee6a 100644
+--- a/src/runtime/sampling/logit_sampler/src/softmax.rs
++++ b/src/runtime/sampling/logit_sampler/src/softmax.rs
+@@ -212,7 +212,8 @@ mod tests {
+         logits[10] = 25.0;
+         logits[11] = f32::NAN;
+         logits[9_999] = f32::NEG_INFINITY;
+-        let penalties = [GufoSamplingPenalty { token: 10, generated_count: 1, repeated: 1 }];
++        let penalties =
++            [GufoSamplingPenalty { token: 10, generated_count: 1, repeated: 1, bias: 0.5 }];
+         for temperature in [0.3f32, 0.7, 1.0, 2.0] {
+             let config = GufoSamplingConfig {
+                 temperature,
+diff --git a/src/runtime/sampling/logit_sampler/src/types.rs b/src/runtime/sampling/logit_sampler/src/types.rs
+index 0d879cbb..af8f2a68 100644
+--- a/src/runtime/sampling/logit_sampler/src/types.rs
++++ b/src/runtime/sampling/logit_sampler/src/types.rs
+@@ -40,13 +40,15 @@ impl GufoSamplingConfig {
+ }
+ 
+ /// Unique token counts: repetition window and full generated response.
+-/// Penalty spans are sorted by token, with unique tokens.
++/// Penalty spans are sorted by token, with unique tokens. `bias` is added to
++/// the logit before the penalties.
+ #[repr(C)]
+-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++#[derive(Debug, Clone, Copy, Default, PartialEq)]
+ pub struct GufoSamplingPenalty {
+     pub token: u32,
+     pub generated_count: u32,
+     pub repeated: u32,
++    pub bias: f32,
+ }
+ 
+ /// A token and its logit or probability.
+diff --git a/src/runtime/sampling/sampling.cpp b/src/runtime/sampling/sampling.cpp
+index cc0e12be..7cd124f5 100644
+--- a/src/runtime/sampling/sampling.cpp
++++ b/src/runtime/sampling/sampling.cpp
+@@ -29,7 +29,9 @@ static_assert(sizeof(TokenPenalty) == sizeof(GufoSamplingPenalty) &&
+               offsetof(TokenPenalty, generated_count) ==
+                   offsetof(GufoSamplingPenalty, generated_count) &&
+               offsetof(TokenPenalty, repeated) ==
+-                  offsetof(GufoSamplingPenalty, repeated));
++                  offsetof(GufoSamplingPenalty, repeated) &&
++              offsetof(TokenPenalty, bias) ==
++                  offsetof(GufoSamplingPenalty, bias));
+ static_assert(sizeof(Probability) == sizeof(GufoSamplingProbability) &&
+               offsetof(Probability, token) ==
+                   offsetof(GufoSamplingProbability, token) &&
+@@ -273,11 +275,20 @@ void SamplingConfig::Validate() const {
+   if (!std::isfinite(presence_penalty)) {
+     throw std::invalid_argument("sampling presence penalty must be finite");
+   }
++  if (logit_bias) {
++    for (std::size_t i = 0; i < logit_bias->size(); ++i) {
++      if (!std::isfinite((*logit_bias)[i].bias))
++        throw std::invalid_argument("sampling logit bias must be finite");
++      if (i != 0 && (*logit_bias)[i - 1].token >= (*logit_bias)[i].token)
++        throw std::invalid_argument(
++            "sampling logit biases must have increasing tokens");
++    }
++  }
+ }
+ 
+ bool SamplingConfig::penalties_enabled() const noexcept {
+   return repeat_penalty != 1.0F || frequency_penalty != 0.0F ||
+-         presence_penalty != 0.0F;
++         presence_penalty != 0.0F || (logit_bias && !logit_bias->empty());
+ }
+ 
+ bool SamplingConfig::uses_random_sampling() const noexcept {
+@@ -391,7 +402,7 @@ SamplingDistribution BuildDistribution(
+     std::span<const float> logits, const SamplingConfig& config,
+     std::span<const TokenId> prompt_tokens,
+     std::span<const TokenId> generated_tokens) {
+-  if (config.constraint || config.reasoning_budget) {
++  if (config.constraint || config.reasoning_budget || config.logit_bias) {
+     SamplerState sampler(config, prompt_tokens);
+     sampler.Accept(generated_tokens);
+     return sampler.Distribution(logits);
+@@ -1050,8 +1061,18 @@ void SamplerState::RebuildPenaltyCounts() {
+       found->repeated = 1;
+     }
+   }
++  if (config_.logit_bias) {
++    for (const auto& entry : *config_.logit_bias) {
++      auto found = std::ranges::lower_bound(penalty_counts_, entry.token, {},
++                                            &TokenPenalty::token);
++      if (found == penalty_counts_.end() || found->token != entry.token)
++        found =
++            penalty_counts_.insert(found, TokenPenalty{.token = entry.token});
++      found->bias = entry.bias;
++    }
++  }
+   std::erase_if(penalty_counts_, [](const auto& p) {
+-    return p.generated_count == 0 && p.repeated == 0;
++    return p.generated_count == 0 && p.repeated == 0 && p.bias == 0.0F;
+   });
+ }
+ 
+diff --git a/src/runtime/sampling/sampling.hpp b/src/runtime/sampling/sampling.hpp
+index 5879cf4a..8d3550fa 100644
+--- a/src/runtime/sampling/sampling.hpp
++++ b/src/runtime/sampling/sampling.hpp
+@@ -44,9 +44,15 @@ struct ReasoningBudget {
+   std::shared_ptr<const std::vector<bool>> blank;
+ };
+ 
++/// An addend to one token's logit (OpenAI's logit_bias).
++struct LogitBias {
++  TokenId token{0};
++  float bias{0.0F};
++};
++
+ /// Model-independent controls for selecting a token from a logit row.
+ ///
+-/// Filters run in this order: penalties, temperature, top-k, top-p, min-p.
++/// Filters run in this order: logit biases, penalties, temperature, top-k, top-p, min-p.
+ /// The defaults preserve Gufo's existing greedy decoding behavior.
+ struct SamplingConfig {
+   /// Observational raw target log probabilities; null disables collection.
+@@ -64,6 +70,9 @@ struct SamplingConfig {
+   std::shared_ptr<const TokenConstraint> constraint;
+   /// Set only for requests whose output starts in, or may open, reasoning.
+   std::shared_ptr<const ReasoningBudget> reasoning_budget;
++  /// Sorted by token, with unique tokens; null or empty for none. The sampler
++  /// carries them in its sparse penalties, so they count as such.
++  std::shared_ptr<const std::vector<LogitBias>> logit_bias;
+ 
+   void Validate() const;
+ 
+@@ -72,11 +81,13 @@ struct SamplingConfig {
+   [[nodiscard]] bool can_use_unmodified_argmax() const noexcept;
+ };
+ 
+-/// Unique token counts: repetition window and full generated response.
++/// Unique token counts: repetition window and full generated response. `bias`
++/// is added to the logit before the penalties.
+ struct TokenPenalty {
+   TokenId token{0};
+   std::uint32_t generated_count{0};
+   std::uint32_t repeated{0};
++  float bias{0.0F};
+ };
+ 
+ struct Probability {
+diff --git a/src/serving/text/model/cpp/generation_trace.cpp b/src/serving/text/model/cpp/generation_trace.cpp
+index e9eb6ac2..86f40b84 100644
+--- a/src/serving/text/model/cpp/generation_trace.cpp
++++ b/src/serving/text/model/cpp/generation_trace.cpp
+@@ -84,6 +84,12 @@ void StartTrace(SchedulerLane& lane, std::uint64_t id,
+   sampling["repeat_last_n"] = lane.sampling.repeat_last_n;
+   sampling["frequency_penalty"] = TraceFloat(lane.sampling.frequency_penalty);
+   sampling["presence_penalty"] = TraceFloat(lane.sampling.presence_penalty);
++  if (lane.sampling.logit_bias) {
++    json::Value biases = json::Value::object();
++    for (const auto& entry : *lane.sampling.logit_bias)
++      biases[std::to_string(entry.token)] = TraceFloat(entry.bias);
++    sampling["logit_bias"] = std::move(biases);
++  }
+   sampling["constrained"] = lane.sampling.constraint != nullptr;
+   trace.record["sampling"] = std::move(sampling);
+   // What the output parser reads the generated text with.
+diff --git a/src/serving/text/model/cpp/text_model_state.cpp b/src/serving/text/model/cpp/text_model_state.cpp
+index a4809782..4e141f1c 100644
+--- a/src/serving/text/model/cpp/text_model_state.cpp
++++ b/src/serving/text/model/cpp/text_model_state.cpp
+@@ -1,6 +1,7 @@
+ #include "src/serving/text/model/cpp/text_model_state.hpp"
+ 
+ #include <stdexcept>
++#include <string>
+ #include <utility>
+ 
+ namespace gufo::server::detail {
+@@ -17,6 +18,19 @@ LoraSnapshot TextModelState::Admit(
+ void TextModelState::RequireSupported(const ChatRequest& request,
+                                       sampling::SamplingConfig sampling,
+                                       std::optional<bool> thinking) const {
++  if (sampling.logit_bias && !sampling.logit_bias->empty()) {
++#if defined(GUFO_HAS_TP2)
++    if (tp_runner != nullptr)
++      throw std::invalid_argument("logit_bias is not supported on a TP=2 pair");
++#endif
++    const auto vocabulary = runner().VocabularySize();
++    // Sorted by token: the last entry has the largest.
++    if (const auto token = sampling.logit_bias->back().token;
++        vocabulary != 0 && token >= vocabulary)
++      throw std::invalid_argument(
++          "logit_bias token " + std::to_string(token) +
++          " exceeds the model's vocabulary of " + std::to_string(vocabulary));
++  }
+   const auto defaults = sampling_defaults.Resolve(thinking);
+   const sampling::SamplingConfig neutral;
+   const auto keep_own = [&](auto field) {
+diff --git a/src/serving/text/model_record/cpp/model_record.cpp b/src/serving/text/model_record/cpp/model_record.cpp
+index dbafb341..544fb701 100644
+--- a/src/serving/text/model_record/cpp/model_record.cpp
++++ b/src/serving/text/model_record/cpp/model_record.cpp
+@@ -31,6 +31,8 @@ GufoChatSampling ToC(const sampling::SamplingConfig& config) {
+       .min_keep = config.min_keep,
+       .repeat_last_n = config.repeat_last_n,
+       .seed = config.seed,
++      .logit_bias_count = 0,
++      .logit_bias = {},
+   };
+ }
+ 
+diff --git a/src/serving/text/sampling_request.cpp b/src/serving/text/sampling_request.cpp
+index 68e9f27b..76975e3f 100644
+--- a/src/serving/text/sampling_request.cpp
++++ b/src/serving/text/sampling_request.cpp
+@@ -4,7 +4,9 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <memory>
+ #include <new>
++#include <span>
+ #include <stdexcept>
+ #include <utility>
+ #include <vector>
+@@ -102,6 +104,14 @@ std::optional<SamplingRequestError> ApplySampling(
+       &output->frequency_penalty);
+   set(GUFO_CHAT_SET_PRESENCE_PENALTY, options.presence_penalty,
+       &output->presence_penalty);
++  if (options.logit_bias_count != 0) {
++    auto biases = std::make_shared<std::vector<sampling::LogitBias>>();
++    biases->reserve(options.logit_bias_count);
++    for (const auto& entry :
++         std::span(options.logit_bias).first(options.logit_bias_count))
++      biases->push_back({.token = entry.token, .bias = entry.bias});
++    output->logit_bias = std::move(biases);
++  }
+ 
+   try {
+     output->Validate();
+diff --git a/tests/runtime/sampling/sampling_test.cpp b/tests/runtime/sampling/sampling_test.cpp
+index 4000b01b..bcbc2470 100644
+--- a/tests/runtime/sampling/sampling_test.cpp
++++ b/tests/runtime/sampling/sampling_test.cpp
+@@ -21,6 +21,7 @@ namespace {
+ 
+ using gufo::sampling::ConstraintVocabulary;
+ using gufo::sampling::JsonConstraint;
++using gufo::sampling::LogitBias;
+ using gufo::sampling::ReasoningBudget;
+ using gufo::sampling::SamplerState;
+ using gufo::sampling::SamplingConfig;
+@@ -444,6 +445,79 @@ void TestTopPOverLargeVocabularyMatchesDefinition() {
+   }
+ }
+ 
++std::shared_ptr<const std::vector<LogitBias>> Biases(
++    std::vector<LogitBias> entries) {
++  return std::make_shared<const std::vector<LogitBias>>(std::move(entries));
++}
++
++void TestLogitBiasShiftsTheRow() {
++  // Sixteenths add up exactly in the row's floats and the sampler's doubles.
++  std::vector<float> logits(2000, 0.0F);
++  for (std::size_t i = 0; i < logits.size(); ++i)
++    logits[i] = static_cast<float>((i * 37) % 101) / 16.0F;
++  const auto entries = Biases({{3, -2.5F}, {700, 6.0F}, {1999, -100.0F}});
++  auto shifted = logits;
++  for (const auto& entry : *entries)
++    shifted[entry.token] += entry.bias;
++
++  for (const float temperature : {0.0F, 0.7F})
++    for (const int top_k : {0, 20})
++      for (const float top_p : {1.0F, 0.9F}) {
++        SamplingConfig plain{
++            .temperature = temperature, .top_k = top_k, .top_p = top_p};
++        plain.seed = 7;
++        auto biased = plain;
++        biased.logit_bias = entries;
++        Expect(!biased.can_use_unmodified_argmax(),
++               "a bias keeps requests off the unmodified argmax path");
++        SamplerState a(plain);
++        SamplerState b(biased);
++        // Accepted tokens and a new history leave the biases in place.
++        for (int step = 0; step < 4; ++step) {
++          const auto want = a.Distribution(shifted);
++          const auto got = b.Distribution(logits);
++          Expect(std::ranges::equal(want.entries(), got.entries(),
++                                    [](const auto& x, const auto& y) {
++                                      return x.token == y.token &&
++                                             std::abs(x.value - y.value) < 1e-9;
++                                    }),
++                 "a biased row samples as the shifted row");
++          const auto token = a.Sample(shifted);
++          Expect(token == b.Sample(logits), "a biased draw is the shifted one");
++          a.Accept(token);
++          b.Accept(token);
++          if (step == 2) {
++            a.ResetHistory({});
++            b.ResetHistory({});
++          }
++        }
++      }
++
++  // A bias joins the penalties of the same token.
++  SamplingConfig config;
++  config.presence_penalty = 1.0F;
++  config.logit_bias = Biases({{2, 1.5F}});
++  SamplerState sampler(config);
++  const std::vector<float> row{0.0F, 1.0F, 0.0F};
++  Expect(sampler.Sample(row) == 2, "a bias can raise a token to the top");
++  sampler.Accept(2);
++  Expect(sampler.Sample(row) == 1, "a bias and a penalty add up");
++
++  for (const auto& wrong :
++       {Biases({{5, 1.0F}, {5, 2.0F}}), Biases({{6, 1.0F}, {5, 1.0F}}),
++        Biases({{5, std::numeric_limits<float>::infinity()}})}) {
++    SamplingConfig invalid;
++    invalid.logit_bias = wrong;
++    bool threw = false;
++    try {
++      invalid.Validate();
++    } catch (const std::invalid_argument&) {
++      threw = true;
++    }
++    Expect(threw, "unsorted, repeated and non-finite biases are refused");
++  }
++}
++
+ }  // namespace
+ 
+ void TestRawLogprobs() {
+@@ -908,6 +982,7 @@ void TestDraftGrammarTokensStylesAndGuards() {
+ }
+ 
+ int main() {
++  TestLogitBiasShiftsTheRow();
+   TestLinearSampleMatchesDistribution();
+   TestConstrainedTopKMatchesMaskedRow();
+   TestConstrainedGreedyMatchesMaskedRow();
+diff --git a/tests/serving/text/sampling_request_golden_test.cpp b/tests/serving/text/sampling_request_golden_test.cpp
+index 829a0754..4d4fd1b5 100644
+--- a/tests/serving/text/sampling_request_golden_test.cpp
++++ b/tests/serving/text/sampling_request_golden_test.cpp
+@@ -478,7 +478,7 @@ std::string OrderOn(const Endpoint& endpoint) {
+                                          R"("samplers":[])",
+                                          R"("draft_n":1)",
+                                          R"("xtc_other":1)",
+-                                         R"("logit_bias":{"1":2})",
++                                         R"("logit_bias":[])",
+                                          R"("mirostat":"x")",
+                                          R"("mirostat":1)",
+                                          R"("typical_p":"x")",
+diff --git a/tests/serving/text/sampling_requests.golden b/tests/serving/text/sampling_requests.golden
+index fd7accf3..82eab281 100644
+--- a/tests/serving/text/sampling_requests.golden
++++ b/tests/serving/text/sampling_requests.golden
+@@ -660,7 +660,7 @@
+ "logit_bias":null => 200
+ "logit_bias":{} => 200
+ "logit_bias":[] => 400 unsupported_sampling: request field 'logit_bias' is not supported
+-"logit_bias":{"1":2} => 400 unsupported_sampling: request field 'logit_bias' is not supported
++"logit_bias":{"1":2} => 200
+ "logit_bias":false => 400 unsupported_sampling: request field 'logit_bias' is not supported
+ "draft":null => 400 unsupported_sampling: request field 'draft' is not supported
+ "draft_":1 => 400 unsupported_sampling: request field 'draft_' is not supported
+@@ -1293,7 +1293,7 @@
+ 1111111111111111.11111111111111111122212222  "samplers":[] => 400 unsupported_sampling: request field 'samplers' is not supported
+ 11111111111111111.1111111111111111122212222  "draft_n":1 => 400 unsupported_sampling: request field 'draft_n' is not supported
+ 111111111111111111.111111111111111122212222  "xtc_other":1 => 400 unsupported_sampling: request field 'xtc_other' is not supported
+-1111111111111111111.11111111111111122212222  "logit_bias":{"1":2} => 400 unsupported_sampling: request field 'logit_bias' is not supported
++1111111111111111111.11111111111111122212222  "logit_bias":[] => 400 unsupported_sampling: request field 'logit_bias' is not supported
+ 11111111111111112222..111111111111122212222  "mirostat":"x" => 400 invalid_sampling: 'mirostat' must be a finite number
+ 11111111111111112222..211111222111122212222  "mirostat":1 => 400 unsupported_sampling: request field 'mirostat' is not supported with a value that enables it
+ 1111111111111111222221..1111111111122212222  "typical_p":"x" => 400 invalid_sampling: 'typical_p' must be a finite number
+@@ -1337,7 +1337,7 @@
+ 1111111111111111.1111111111111121122122222122  "samplers":[] => 400 unsupported_sampling: request field 'samplers' is not supported
+ 11111111111111111.111111111111121122122222122  "draft_n":1 => 400 unsupported_sampling: request field 'draft_n' is not supported
+ 111111111111111111.11111111111121122122222122  "xtc_other":1 => 400 unsupported_sampling: request field 'xtc_other' is not supported
+-1111111111111111111.1111111111121122122222122  "logit_bias":{"1":2} => 400 unsupported_sampling: request field 'logit_bias' is not supported
++1111111111111111111.1111111111121122122222122  "logit_bias":[] => 400 unsupported_sampling: request field 'logit_bias' is not supported
+ 11111111111111112222..11111111121122122222122  "mirostat":"x" => 400 invalid_sampling: 'mirostat' must be a finite number
+ 11111111111111112222..21111122221122122222122  "mirostat":1 => 400 unsupported_sampling: request field 'mirostat' is not supported with a value that enables it
+ 1111111111111111222221..111111121122122222122  "typical_p":"x" => 400 invalid_sampling: 'typical_p' must be a finite number
+@@ -1383,7 +1383,7 @@
+ 1111111111111111.1111111111111122211222222222  "samplers":[] => 400 unsupported_sampling: request field 'samplers' is not supported
+ 11111111111111111.111111111111122211222222222  "draft_n":1 => 400 unsupported_sampling: request field 'draft_n' is not supported
+ 111111111111111111.11111111111122211222222222  "xtc_other":1 => 400 unsupported_sampling: request field 'xtc_other' is not supported
+-1111111111111111111.1111111111122211222222222  "logit_bias":{"1":2} => 400 unsupported_sampling: request field 'logit_bias' is not supported
++1111111111111111111.1111111111122211222222222  "logit_bias":[] => 400 unsupported_sampling: request field 'logit_bias' is not supported
+ 11111111111111112222..11111111122211222222222  "mirostat":"x" => 400 invalid_sampling: 'mirostat' must be a finite number
+ 11111111111111112222..21111122222211222222222  "mirostat":1 => 400 unsupported_sampling: request field 'mirostat' is not supported with a value that enables it
+ 1111111111111111222221..111111122211222222222  "typical_p":"x" => 400 invalid_sampling: 'typical_p' must be a finite number
+@@ -1429,7 +1429,7 @@
+ 1111111111111111.11111111111111222222122212  "samplers":[] => 400 unsupported_sampling: request field 'samplers' is not supported
+ 11111111111111111.1111111111111222222122212  "draft_n":1 => 400 unsupported_sampling: request field 'draft_n' is not supported
+ 111111111111111111.111111111111222222122212  "xtc_other":1 => 400 unsupported_sampling: request field 'xtc_other' is not supported
+-1111111111111111111.11111111111222222122212  "logit_bias":{"1":2} => 400 unsupported_sampling: request field 'logit_bias' is not supported
++1111111111111111111.11111111111222222122212  "logit_bias":[] => 400 unsupported_sampling: request field 'logit_bias' is not supported
+ 11111111111111112222..111111111222222122212  "mirostat":"x" => 400 invalid_sampling: 'mirostat' must be a finite number
+ 11111111111111112222..211111222222222122212  "mirostat":1 => 400 unsupported_sampling: request field 'mirostat' is not supported with a value that enables it
+ 1111111111111111222221..1111111222222122212  "typical_p":"x" => 400 invalid_sampling: 'typical_p' must be a finite number
+@@ -1473,7 +1473,7 @@
+ 1111111111111111.1111111111111122222122222122  "samplers":[] => 400 unsupported_sampling: request field 'samplers' is not supported
+ 11111111111111111.111111111111122222122222122  "draft_n":1 => 400 unsupported_sampling: request field 'draft_n' is not supported
+ 111111111111111111.11111111111122222122222122  "xtc_other":1 => 400 unsupported_sampling: request field 'xtc_other' is not supported
+-1111111111111111111.1111111111122222122222122  "logit_bias":{"1":2} => 400 unsupported_sampling: request field 'logit_bias' is not supported
++1111111111111111111.1111111111122222122222122  "logit_bias":[] => 400 unsupported_sampling: request field 'logit_bias' is not supported
+ 11111111111111112222..11111111122222122222122  "mirostat":"x" => 400 invalid_sampling: 'mirostat' must be a finite number
+ 11111111111111112222..21111122222222122222122  "mirostat":1 => 400 unsupported_sampling: request field 'mirostat' is not supported with a value that enables it
+ 1111111111111111222221..111111122222122222122  "typical_p":"x" => 400 invalid_sampling: 'typical_p' must be a finite number
