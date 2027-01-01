@@ -13,7 +13,7 @@
     - モデルと同じ大きさの空き容量が必要。出力先が既にある場合はエラーになる。
 
 使い方:
-    python3 scripts/fix_gguf_pre.py 入力.gguf 出力.gguf
+    python3 scripts/fix_gguf_pre_muse_glimmer.py 入力.gguf 出力.gguf
 """
 import shutil, struct, sys
 src, dst = sys.argv[1], sys.argv[2]

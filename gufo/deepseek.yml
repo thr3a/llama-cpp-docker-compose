@@ -1,0 +1,10 @@
+services:
+  main:
+    command: >
+      gufo serve --host 0.0.0.0 --port 8000 llm
+      --stream-experts --sessions 1 --expert-cache-bytes 98784247808
+      --model /models/deepseek41-fixed/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf
+      --mmproj /models/deepseek41/mmproj-BF16.gguf
+      --speculative dspark
+      --dspark-model /models/deepseek41/DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf
+      --served-model-name gpt-4o-mini --context 100000
